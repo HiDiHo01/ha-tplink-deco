@@ -195,6 +195,9 @@
     "switch": {
       "guest_wifi": {
         "name": "Wi-Fi para convidados"
+      },
+      "iot_wifi": {
+        "name": "Rede Wi-Fi IoT"
       }
     }
   }

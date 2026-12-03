@@ -1,6 +1,7 @@
 from homeassistant.components.switch import DOMAIN as SWITCH_DOMAIN
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
@@ -11,6 +12,8 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import COORDINATOR_DECOS_KEY
 from .const import COORDINATOR_WIRELESS_KEY
 from .const import DOMAIN
+from .coordinator import TpLinkDeco
+from .coordinator import TplinkDecoUpdateCoordinator
 from .device import create_device_info
 from .wireless import TplinkDecoWirelessUpdateCoordinator
 
@@ -63,28 +66,44 @@ async def async_setup_entry(
         return
 
     tracked_masters: set[str] = set()
+    tracked_guest_masters: set[str] = set()
 
     @callback
-    def add_guest_switch() -> None:
-        """Discover the guest control only after a supported WLAN read."""
+    def add_iot_switch() -> None:
+        """Discover IoT control only after a current master's valid WLAN poll."""
         master = coordinator.data.master_deco
         if (
             master is None
-            or not isinstance(wireless_coordinator.data, dict)
-            or "guest" not in wireless_coordinator.data
             or master.mac in tracked_masters
+            or not wireless_coordinator.iot_state_is_current(master.mac)
+        ):
+            return
+        async_add_entities(
+            [DecoIotWifiSwitch(wireless_coordinator, coordinator, master)]
+        )
+        tracked_masters.add(master.mac)
+
+    @callback
+    def add_wireless_switches() -> None:
+        """Discover both controls independently, without duplicate entities."""
+        add_iot_switch()
+        master = coordinator.data.master_deco
+        if (
+            master is None
+            or master.mac in tracked_guest_masters
+            or not wireless_coordinator.guest_state_is_current(master.mac)
         ):
             return
         async_add_entities(
             [DecoGuestWifiSwitch(wireless_coordinator, coordinator, master)]
         )
-        tracked_masters.add(master.mac)
+        tracked_guest_masters.add(master.mac)
 
     config_entry.async_on_unload(
-        wireless_coordinator.async_add_listener(add_guest_switch)
+        wireless_coordinator.async_add_listener(add_wireless_switches)
     )
-    config_entry.async_on_unload(coordinator.async_add_listener(add_guest_switch))
-    add_guest_switch()
+    config_entry.async_on_unload(coordinator.async_add_listener(add_wireless_switches))
+    add_wireless_switches()
 
 
 class DecoPollingSwitch(SwitchEntity):
@@ -119,10 +138,73 @@ class DecoPollingSwitch(SwitchEntity):
         self.async_write_ha_state()
 
 
-class DecoGuestWifiSwitch(CoordinatorEntity, SwitchEntity):
-    """Control guest WiFi only on the owning, current master Deco."""
+class DecoIotWifiSwitch(CoordinatorEntity, SwitchEntity):
+    """Switch the independently managed Deco IoT wireless network."""
 
     _attr_has_entity_name = True
+    _attr_name = "IoT WiFi"
+    _attr_translation_key = "iot_wifi"
+    _attr_icon = "mdi:wifi-cog"
+
+    def __init__(
+        self,
+        coordinator: TplinkDecoWirelessUpdateCoordinator,
+        deco_coordinator: TplinkDecoUpdateCoordinator,
+        master_deco: TpLinkDeco,
+    ) -> None:
+        """Bind a stable, distinct switch ID to the original master Deco."""
+        super().__init__(coordinator)
+        self._deco_coordinator = deco_coordinator
+        self._master_deco = master_deco
+        self._attr_unique_id = f"{master_deco.mac}_iot_wifi_switch"
+
+    async def async_added_to_hass(self) -> None:
+        """React immediately to master changes and remove listeners on unload."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            self._deco_coordinator.async_add_listener(self._handle_master_change)
+        )
+
+    @callback
+    def _handle_master_change(self) -> None:
+        """Mark a previous master's switch unavailable without reattribution."""
+        self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        """Permit control only for a fresh status from the original master."""
+        return super().available and self.coordinator.iot_state_is_current(
+            self._master_deco.mac
+        )
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return the router-observed state, never an optimistic command."""
+        data = self.coordinator.data
+        return data.get("iot") if isinstance(data, dict) else None
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """Attach the entity to the existing master Deco device."""
+        return create_device_info(
+            self._master_deco, self._master_deco, self._deco_coordinator
+        )
+
+    async def async_turn_on(self, **kwargs: object) -> None:
+        """Enable IoT WiFi through its owner-guarded coordinator."""
+        await self.coordinator.async_set_iot_enabled(True, self._master_deco.mac)
+
+    async def async_turn_off(self, **kwargs: object) -> None:
+        """Disable IoT WiFi through its owner-guarded coordinator."""
+        await self.coordinator.async_set_iot_enabled(False, self._master_deco.mac)
+
+
+class DecoGuestWifiSwitch(CoordinatorEntity, SwitchEntity):
+    """Switch the experimental Deco guest wireless network."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_registry_enabled_default = False
     _attr_name = "Guest WiFi"
     _attr_translation_key = "guest_wifi"
     _attr_icon = "mdi:wifi-lock-open"
@@ -130,57 +212,51 @@ class DecoGuestWifiSwitch(CoordinatorEntity, SwitchEntity):
     def __init__(
         self,
         coordinator: TplinkDecoWirelessUpdateCoordinator,
-        deco_coordinator,
-        master_deco,
+        deco_coordinator: TplinkDecoUpdateCoordinator,
+        master_deco: TpLinkDeco,
     ) -> None:
-        """Associate the switch with its master without replacing status sensors."""
+        """Bind a stable, distinct switch ID to the original master Deco."""
         super().__init__(coordinator)
         self._deco_coordinator = deco_coordinator
         self._master_deco = master_deco
         self._attr_unique_id = f"{master_deco.mac}_guest_wifi_switch"
 
     async def async_added_to_hass(self) -> None:
-        """Observe master handovers before allowing user writes."""
+        """React immediately to master changes and remove listeners on unload."""
         await super().async_added_to_hass()
         self.async_on_remove(
-            self._deco_coordinator.async_add_listener(self._handle_master_update)
+            self._deco_coordinator.async_add_listener(self._handle_master_change)
         )
 
     @callback
-    def _handle_master_update(self) -> None:
-        """Re-evaluate availability when the selected master changes."""
+    def _handle_master_change(self) -> None:
+        """Mark a previous master's switch unavailable without reattribution."""
         self.async_write_ha_state()
 
     @property
     def available(self) -> bool:
-        """Reject stale firmware data and formerly owned masters."""
-        master = self._deco_coordinator.data.master_deco
-        return (
-            master is not None
-            and master.mac == self._master_deco.mac
-            and not self._deco_coordinator.paused
-            and super().available
-            and isinstance(self.coordinator.data, dict)
-            and "guest" in self.coordinator.data
+        """Permit control only for a fresh status from the original master."""
+        return super().available and self.coordinator.guest_state_is_current(
+            self._master_deco.mac
         )
 
     @property
     def is_on(self) -> bool | None:
-        """Report the observed router state, not the commanded state."""
+        """Return the router-observed state, never an optimistic command."""
         data = self.coordinator.data
         return data.get("guest") if isinstance(data, dict) else None
 
     @property
     def device_info(self) -> DeviceInfo:
-        """Link the guest switch to the existing master Deco."""
+        """Attach the entity to the existing master Deco device."""
         return create_device_info(
             self._master_deco, self._master_deco, self._deco_coordinator
         )
 
-    async def async_turn_on(self, **kwargs) -> None:
-        """Enable the supported guest WiFi bands on the current master."""
+    async def async_turn_on(self, **kwargs: object) -> None:
+        """Enable Guest WiFi through its owner-guarded coordinator."""
         await self.coordinator.async_set_guest_enabled(True, self._master_deco.mac)
 
-    async def async_turn_off(self, **kwargs) -> None:
-        """Disable the supported guest WiFi bands on the current master."""
+    async def async_turn_off(self, **kwargs: object) -> None:
+        """Disable Guest WiFi through its owner-guarded coordinator."""
         await self.coordinator.async_set_guest_enabled(False, self._master_deco.mac)

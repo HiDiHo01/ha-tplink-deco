@@ -99,19 +99,44 @@ The integration omits the message from its logs and diagnostics download.
 
 ### Guest WiFi switch (experimental; firmware verification pending)
 
-The **Guest WiFi** switch is associated with the master Deco and appears only
-after the firmware reports a recognized guest-network state. It is distinct
-from the existing read-only Guest WiFi binary sensor. Turning it on or off
-re-reads the guest bands and sends only their `enable` flags through the
-encrypted local Deco API; it does not send network names or passwords.
-Changes are never sent at startup or during normal polling. If the master
-changes, the WLAN fields are unsupported or the router does not confirm the
-new state, the command fails rather than reporting a fictitious success.
+The Guest WiFi switch is disabled by default in the entity registry. It
+controls recognized guest bands on the confirmed online master using the
+existing encrypted local web API and local admin credentials. It does not
+use TMP, SSH, a TP-Link cloud account or an additional dependency.
 
-**Important:** Exact partial-write behavior and encrypted write acknowledgements
-have not been verified on physical TP-Link Deco firmware. Do not rely on this
-experimental switch until the particular router model and firmware have been
-tested, especially when the guest WiFi network is in active use.
+Guest and IoT actions share one per-entry write lock. Every Guest write
+requires fresh band flags, an explicit encrypted acknowledgement and
+matching readback of every target band. The existing read-only Guest
+WiFi binary sensor and polling switch remain unchanged. The partial
+web API write contract is experimental and must be validated on the
+target firmware before production use. TMP hardware tests are not
+evidence of HTTPS write support.
+
+### IoT network switch (experimental; firmware verification pending)
+
+The **IoT-netwerk** (`IoT WiFi`) Home Assistant `switch` controls the
+IoT network on the confirmed online master Deco. It is discovered only after
+a valid current IoT status read and remains independent of the existing
+read-only `binary_sensor` for IoT WiFi. The master device and entity IDs
+of existing status and polling controls remain unchanged.
+
+Each user-initiated on/off action re-reads the `iot.host.enable` flag,
+checks master MAC and generation, and submits only
+`{"operation":"write","params":{"iot":{"host":{"enable":true|false}}}}`
+through the existing authenticated, encrypted
+`admin/wireless?form=wlan` API. The value shown is the subsequently
+observed router state, never an optimistic command. Unsupported firmware,
+missing or malformed flags, loss of online-master ownership, or
+failed/uncertain write acknowledgement cause a controlled failure.
+The integration never retries a potentially applied write or changes SSIDs,
+passwords, bands, VLANs, guest networks or main WiFi settings.
+
+**Firmware limitation:** The partial IoT network write and encrypted write
+acknowledgement are documented by an independent reverse-engineered API,
+but have not been tested on physical Deco firmware in this integration.
+The merged IoT implementation remains experimental until tested with
+supported models and firmware. Disabling IoT WiFi will disconnect devices that rely
+on that network; confirm that this is acceptable before using the switch.
 
 ### Optional mobile WAN data usage (upstream #631)
 

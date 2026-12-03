@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from collections.abc import Callable
 import hashlib
 import json
 import logging
@@ -38,6 +39,10 @@ from .exceptions import UnsafeRedirectException
 from .system_log import MAX_SYSTEM_LOG_BYTES
 from .system_log import SystemLogLevel
 from .system_log import decode_system_log
+
+GUEST_WIFI_BANDS = frozenset(
+    {"band2_4", "band5", "band5_1", "band5_2", "band6", "band6_2"}
+)
 
 AES_KEY_BYTES = 16
 MIN_AES_KEY = 10 ** (AES_KEY_BYTES - 1)
@@ -296,47 +301,124 @@ class TplinkDecoApi:
             raise UnexpectedApiException("Wireless status response is malformed")
         return result
 
-    async def async_set_guest_wireless(
-        self, band_names: tuple[str, ...], enabled: bool
+    async def async_set_iot_wireless(
+        self, enabled: bool, owner_is_current: Callable[[], bool]
     ) -> None:
-        """Submit one explicit guest-network write without automatic retries."""
-        if type(enabled) is not bool or not band_names:
-            raise ValueError("Guest WiFi requires an explicit boolean and bands")
-        if any(
-            re.fullmatch(r"band[0-9]+(?:_[0-9]+)*", band) is None for band in band_names
-        ) or len(set(band_names)) != len(band_names):
-            raise ValueError("Guest WiFi band selection is invalid")
+        """Send one guarded, encrypted IoT WiFi enable command without retries."""
+        if type(enabled) is not bool:
+            raise ValueError("IoT WiFi state must be a boolean")
+        if not callable(owner_is_current):
+            raise ValueError("IoT WiFi requires a master ownership guard")
+        if not owner_is_current():
+            raise UnexpectedApiException("IoT WiFi master is no longer current")
 
         await self.async_login_if_needed()
-        context = "Set wireless guest network"
-        payload = {
-            "operation": "write",
-            "params": {band: {"guest": {"enable": enabled}} for band in band_names},
-        }
-        # Never retry a write after a timeout or an ambiguous transport failure.
-        failure = False
+        # Authentication can await; never send a command for a superseded master.
+        if not owner_is_current():
+            raise UnexpectedApiException("IoT WiFi master changed before the write")
+
+        failed = False
         try:
             response = await self._async_post(
-                context,
+                "Set IoT WiFi",
                 f"{self._host}/cgi-bin/luci/;stok={self._stok}/admin/wireless",
                 params={"form": "wlan"},
-                data=self._encode_payload(payload),
+                data=self._encode_payload(
+                    {
+                        "operation": "write",
+                        "params": {"iot": {"host": {"enable": enabled}}},
+                    }
+                ),
             )
-            encrypted = response.get("data") if isinstance(response, dict) else None
-            if not isinstance(encrypted, str) or not encrypted:
-                failure = True
+            ciphertext = response.get("data") if isinstance(response, dict) else None
+            if not isinstance(ciphertext, str) or not ciphertext:
+                failed = True
             else:
-                result = self._decrypt_data("Get wireless status", encrypted)
-                if not isinstance(result, dict):
-                    failure = True
-                else:
-                    status = result.get("error_code", result.get("errorcode"))
-                    failure = type(status) is not int or status != 0
+                # Reuse the WLAN decoder's privacy-safe error boundary.
+                payload = self._decrypt_data("Get wireless status", ciphertext)
+                status = (
+                    payload.get("error_code", payload.get("errorcode"))
+                    if isinstance(payload, dict)
+                    else None
+                )
+                failed = (
+                    type(status) is not int
+                    or status != 0
+                    or not isinstance(payload.get("result"), dict)
+                )
         except Exception:
-            failure = True
-        if failure:
+            # Never replay an uncertain write or surface a token-bearing cause.
+            failed = True
+        if failed or not owner_is_current():
             raise UnexpectedApiException(
-                "Guest WiFi change was not confirmed; refresh the router state"
+                "IoT WiFi change could not be confirmed; refresh router state"
+            )
+
+    async def async_set_guest_wireless(
+        self,
+        band_names: tuple[str, ...],
+        enabled: bool,
+        owner_is_current: Callable[[], bool],
+    ) -> None:
+        """Send one guarded, encrypted Guest WiFi enable command without retries."""
+        if type(enabled) is not bool:
+            raise ValueError("Guest WiFi state must be a boolean")
+        if (
+            not band_names
+            or any(
+                not isinstance(band, str) or band not in GUEST_WIFI_BANDS
+                for band in band_names
+            )
+            or len(set(band_names)) != len(band_names)
+        ):
+            raise ValueError("Guest WiFi band selection is invalid")
+        if not callable(owner_is_current):
+            raise ValueError("Guest WiFi requires a master ownership guard")
+        if not owner_is_current():
+            raise UnexpectedApiException("Guest WiFi master is no longer current")
+
+        await self.async_login_if_needed()
+        # Authentication can await; never send a command for a superseded master.
+        if not owner_is_current():
+            raise UnexpectedApiException("Guest WiFi master changed before the write")
+
+        failed = False
+        try:
+            response = await self._async_post(
+                "Set Guest WiFi",
+                f"{self._host}/cgi-bin/luci/;stok={self._stok}/admin/wireless",
+                params={"form": "wlan"},
+                data=self._encode_payload(
+                    {
+                        "operation": "write",
+                        "params": {
+                            band: {"guest": {"enable": enabled}} for band in band_names
+                        },
+                    }
+                ),
+            )
+            ciphertext = response.get("data") if isinstance(response, dict) else None
+            if not isinstance(ciphertext, str) or not ciphertext:
+                failed = True
+            else:
+                # Reuse the WLAN decoder's privacy-safe error boundary.
+                payload = self._decrypt_data("Get wireless status", ciphertext)
+                status = (
+                    payload.get("error_code", payload.get("errorcode"))
+                    if isinstance(payload, dict)
+                    else None
+                )
+                failed = (
+                    type(status) is not int
+                    or status != 0
+                    or not isinstance(payload.get("result"), dict)
+                )
+        except Exception:
+            # Never replay an uncertain write or surface a token-bearing cause.
+            failed = True
+        if failed or not owner_is_current():
+            raise UnexpectedApiException(
+                "Guest WiFi change could not be confirmed; refresh router state"
             )
 
     async def async_get_mobile_data_usage(self) -> int | None:
