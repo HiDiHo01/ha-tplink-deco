@@ -421,7 +421,9 @@ class TplinkDecoWirelessUpdateCoordinator(DataUpdateCoordinator[dict[str, bool]]
             except Exception:
                 write_failed = True
             if write_failed:
-                raise UpdateFailed("Guest WiFi write was not confirmed; check the router")
+                raise UpdateFailed(
+                    "Guest WiFi write was not confirmed; check the router"
+                )
             if not self._iot_owner_is_current(master_mac, generation):
                 raise UpdateFailed("Master Deco changed during guest WiFi update")
 
