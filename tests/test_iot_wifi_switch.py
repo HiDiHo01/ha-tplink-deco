@@ -56,7 +56,9 @@ def _wireless() -> TplinkDecoWirelessUpdateCoordinator:
     wireless._observed_master_mac = MASTER_MAC
     wireless._master_generation = 0
     wireless._iot_state_identity = (MASTER_MAC, 0)
-    wireless._iot_write_lock = asyncio.Lock()
+    wireless._guest_state_identity = None
+    wireless._guest_flags = {}
+    wireless._wireless_write_lock = asyncio.Lock()
     wireless.last_update_success = True
     wireless.data = {"iot": True}
     wireless.async_refresh = AsyncMock()

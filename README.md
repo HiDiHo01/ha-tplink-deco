@@ -108,6 +108,21 @@ Recorder can retain it in history and backups. The sensor displays up to
 255 characters on one line and becomes unavailable when the message clears.
 The integration omits the message from its logs and diagnostics download.
 
+### Guest WiFi switch (experimental; firmware verification pending)
+
+The Guest WiFi switch is disabled by default in the entity registry. It
+controls recognized guest bands on the confirmed online master using the
+existing encrypted local web API and local admin credentials. It does not
+use TMP, SSH, a TP-Link cloud account or an additional dependency.
+
+Guest and IoT actions share one per-entry write lock. Every Guest write
+requires fresh band flags, an explicit encrypted acknowledgement and
+matching readback of every target band. The existing read-only Guest
+WiFi binary sensor and polling switch remain unchanged. The partial
+web API write contract is experimental and must be validated on the
+target firmware before production use. TMP hardware tests are not
+evidence of HTTPS write support.
+
 ### IoT network switch (experimental; firmware verification pending)
 
 The **IoT-netwerk** (`IoT WiFi`) Home Assistant `switch` controls the
@@ -130,8 +145,8 @@ passwords, bands, VLANs, guest networks or main WiFi settings.
 **Firmware limitation:** The partial IoT network write and encrypted write
 acknowledgement are documented by an independent reverse-engineered API,
 but have not been tested on physical Deco firmware in this integration.
-This pull request remains experimental/draft until tested with supported
-models and firmware. Disabling IoT WiFi will disconnect devices that rely
+The merged IoT implementation remains experimental until tested with
+supported models and firmware. Disabling IoT WiFi will disconnect devices that rely
 on that network; confirm that this is acceptable before using the switch.
 
 ### Optional mobile WAN data usage (upstream #631)

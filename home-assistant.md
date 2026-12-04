@@ -675,6 +675,17 @@ not duplicate their general standards.
 
 ## Optional read-only WiFi status (upstream #627)
 
+The experimental Guest switch in PR #79 uses the same local encrypted
+WLAN API and local admin session as the IoT switch merged in PR #80.
+It is disabled by default in the entity registry and retains its
+`<master_mac>_guest_wifi_switch` unique ID. Both write paths share one
+entry-owned lock and require the confirmed online master and its
+generation to remain current. Guest readback validates every target
+band, not the aggregated `any()` sensor value. No TMP, SSH or cloud
+account is required. Neither partial HTTPS write contract is validated
+by the separate successful TMP hardware tests. The Guest switch is
+pending merge and physical HTTPS firmware validation.
+
 The third, entry-owned coordinator reads the local `admin/wireless?form=wlan`
 endpoint independently from the mandatory Deco and client coordinators.
 The optional mobile coordinator merged in PR #43 is the **separate fourth**
@@ -750,7 +761,7 @@ crypto material are not logged during transport/login. Unexpected wireless
 API exceptions are contained as optional update failures, while Home
 Assistant authentication errors and task cancellation remain distinct.
 
-## IoT WiFi switch (unmerged feature branch)
+## IoT WiFi switch (merged PR #80; experimental)
 
 The IoT status `binary_sensor` remains a read-only entity with the original
 `<master_mac>_wifi_iot` unique ID. The separate `switch` uses
@@ -775,12 +786,12 @@ WLAN failure cooldown remains independent of the Deco/client coordinators;
 no SSIDs, passwords, tokens or raw router payloads are logged or transmitted
 as part of the setting change.
 
-This feature is **not yet on `main`** and partial IoT writes remain
+This feature is on `main` after PR #80; partial IoT writes remain
 **unverified on physical TP-Link Deco hardware**. The documented request
 shape is based on independent protocol analysis, not a device-tested
-guarantee for every firmware. Keep this PR in draft until a supported
-model's write acknowledgement, readback and safe partial-update behavior
-have been verified. Turning off the IoT network disconnects its clients.
+guarantee for every firmware. Physical validation of a supported model's
+write acknowledgement, readback and safe partial-update behavior is
+still required. Turning off the IoT network disconnects its clients.
 
 ## Optional mobile WAN usage and error contract (merged PR #43)
 

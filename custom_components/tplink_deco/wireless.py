@@ -17,6 +17,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
+from .api import GUEST_WIFI_BANDS
 from .api import TplinkDecoApi
 from .api import decode_name_with_fallback
 from .const import ATTR_SSID
@@ -102,6 +103,28 @@ def _parse_enabled(value: object) -> bool | None:
         if state in {"0", "disable", "disabled", "off", "false"}:
             return False
     return None
+
+
+def _guest_band_flags(config: object) -> dict[str, bool]:
+    """Return all recognized guest enable flags, or reject ambiguous data."""
+    if not isinstance(config, dict):
+        return {}
+    flags: dict[str, bool] = {}
+    for band, radio in config.items():
+        if not isinstance(band, str) or not band.startswith("band"):
+            continue
+        if not isinstance(radio, dict):
+            return {}
+        if "guest" not in radio:
+            continue
+        section = radio["guest"]
+        if band not in GUEST_WIFI_BANDS or not isinstance(section, dict):
+            return {}
+        enabled = _parse_enabled(section.get("enable"))
+        if enabled is None:
+            return {}
+        flags[band] = enabled
+    return flags
 
 
 def parse_wireless_states(config: object) -> dict[str, bool]:
@@ -201,7 +224,10 @@ class TplinkDecoWirelessUpdateCoordinator(DataUpdateCoordinator[dict[str, bool]]
         self._ssid_master_generation: int | None = None
         self._next_retry = 0.0
         self._consecutive_failures = 0
-        self._iot_write_lock = asyncio.Lock()
+        # Serialize both optional network controls on this entry.
+        self._wireless_write_lock = asyncio.Lock()
+        self._guest_state_identity: tuple[str, int] | None = None
+        self._guest_flags: dict[str, bool] = {}
         self._iot_state_identity: tuple[str, int] | None = None
         if config_entry is not None:
             config_entry.async_on_unload(
@@ -223,6 +249,8 @@ class TplinkDecoWirelessUpdateCoordinator(DataUpdateCoordinator[dict[str, bool]]
             self._observed_master_mac = master_mac
             self._master_generation += 1
             self._iot_state_identity = None
+            self._guest_state_identity = None
+            self._guest_flags = {}
             self.ssids = {}
             self._ssid_master_mac = None
             self._ssid_master_generation = None
@@ -279,7 +307,7 @@ class TplinkDecoWirelessUpdateCoordinator(DataUpdateCoordinator[dict[str, bool]]
         if type(enabled) is not bool:
             raise ValueError("IoT WiFi state must be a boolean")
 
-        async with self._iot_write_lock:
+        async with self._wireless_write_lock:
             current_mac, generation = self._observe_master()
             if current_mac != master_mac or not self.iot_state_is_current(master_mac):
                 raise UpdateFailed("IoT WiFi is unavailable on the current master")
@@ -329,6 +357,91 @@ class TplinkDecoWirelessUpdateCoordinator(DataUpdateCoordinator[dict[str, bool]]
             ):
                 raise UpdateFailed("IoT WiFi state could not be verified after write")
 
+    def guest_state_is_current(self, master_mac: str) -> bool:
+        """Require a current guest snapshot on the confirmed online master."""
+        current_mac, generation = self._observe_master()
+        return (
+            current_mac == master_mac
+            and self._guest_state_identity == (master_mac, generation)
+            and self._iot_owner_is_current(master_mac, generation)
+            and self.last_update_success
+            and bool(self._guest_flags)
+        )
+
+    async def _async_read_guest_flags(self) -> dict[str, bool]:
+        """Read guest flags without propagating private router errors."""
+        failed = False
+        try:
+            config = await async_call_and_propagate_config_error(
+                self.api.async_get_wireless
+            )
+        except ConfigEntryAuthFailed:
+            raise
+        except Exception:
+            failed = True
+            config = None
+        if failed:
+            raise UpdateFailed("Unable to verify guest WiFi settings")
+        return _guest_band_flags(config)
+
+    async def async_set_guest_enabled(self, enabled: bool, master_mac: str) -> None:
+        """Apply one explicit Guest WiFi command and verify every target band."""
+        if type(enabled) is not bool:
+            raise ValueError("Guest WiFi state must be a boolean")
+        async with self._wireless_write_lock:
+            _, generation = self._observe_master()
+            if not self.guest_state_is_current(master_mac):
+                raise UpdateFailed("Guest WiFi is unavailable on the current master")
+            before = await self._async_read_guest_flags()
+            if not self._iot_owner_is_current(master_mac, generation):
+                raise UpdateFailed("Master Deco changed before the guest WiFi write")
+            if not before or before.keys() != self._guest_flags.keys():
+                raise UpdateFailed("Guest WiFi bands are unsupported or changed")
+
+            expected = dict.fromkeys(before, enabled)
+            if before == expected:
+                await self.async_refresh()
+                if (
+                    not self.guest_state_is_current(master_mac)
+                    or self._guest_flags != expected
+                    or not self._iot_owner_is_current(master_mac, generation)
+                ):
+                    raise UpdateFailed("Guest WiFi state could not be verified")
+                return
+
+            write_failed = False
+            try:
+                await self.api.async_set_guest_wireless(
+                    tuple(sorted(before)),
+                    enabled,
+                    lambda: self._iot_owner_is_current(master_mac, generation),
+                )
+            except ConfigEntryAuthFailed:
+                raise
+            except Exception:
+                write_failed = True
+            if write_failed:
+                raise UpdateFailed(
+                    "Guest WiFi write was not confirmed; check the router"
+                )
+            if not self._iot_owner_is_current(master_mac, generation):
+                raise UpdateFailed("Master Deco changed during guest WiFi update")
+
+            # A fresh per-band read is required; any(flags) is not sufficient.
+            observed = await self._async_read_guest_flags()
+            if (
+                not self._iot_owner_is_current(master_mac, generation)
+                or observed != expected
+            ):
+                raise UpdateFailed("Guest WiFi state could not be verified after write")
+            await self.async_refresh()
+            if (
+                not self.guest_state_is_current(master_mac)
+                or self._guest_flags != expected
+                or not self._iot_owner_is_current(master_mac, generation)
+            ):
+                raise UpdateFailed("Guest WiFi state could not be verified after write")
+
     @property
     def retry_remaining_seconds(self) -> int:
         """Return remaining optional-endpoint cooldown in seconds."""
@@ -356,6 +469,7 @@ class TplinkDecoWirelessUpdateCoordinator(DataUpdateCoordinator[dict[str, bool]]
             if not isinstance(response, dict):
                 raise ValueError("Wireless status response must be a mapping")
             states = parse_wireless_states(response)
+            guest_flags = _guest_band_flags(response)
             # Parse optional private fields inside the same guarded operation.
             # Do not publish a partial refresh or reset backoff if it fails.
             names = (
@@ -400,6 +514,17 @@ class TplinkDecoWirelessUpdateCoordinator(DataUpdateCoordinator[dict[str, bool]]
                 self.ssids = {}
                 self._ssid_master_mac = None
                 self._ssid_master_generation = None
+            if (
+                current_master is not None
+                and (request_master, request_generation)
+                == (current_master, current_generation)
+                and guest_flags
+            ):
+                self._guest_flags = guest_flags
+                self._guest_state_identity = (current_master, current_generation)
+            else:
+                self._guest_flags = {}
+                self._guest_state_identity = None
             self._iot_state_identity = (
                 (current_master, current_generation)
                 if current_master is not None

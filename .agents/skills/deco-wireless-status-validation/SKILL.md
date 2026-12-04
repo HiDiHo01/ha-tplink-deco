@@ -129,6 +129,14 @@ present on an open PR is not yet present on deployed `main`.
   A mocked encrypted ACK is **not** firmware proof; keep the PR draft until
   real write/readback behavior is confirmed on supported models. Do not
   retry uncertain writes or report success without readback.
+- **Transport evidence and shared write ownership (PRs #79/#80):**
+  Hardware tests using TMP over SSH do not validate the encrypted
+  local web WLAN write contract. Keep experimental Guest controls
+  disabled by default and the PR draft pending HTTPS firmware tests.
+  Share one entry-owned lock with the existing IoT control, and
+  verify the full set of targeted Guest enable flags in fresh readback;
+  a true aggregate `any()` state can conceal a partially applied write.
+  Preserve local admin authentication and do not add a TMP fallback.
 - **Preflight and concurrency:** Re-read supported network/band
   settings before writing; require the control's entry, selected
   master and capability to remain current. Serialize writes per
