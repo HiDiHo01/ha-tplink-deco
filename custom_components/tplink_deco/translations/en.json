@@ -185,6 +185,9 @@
       }
     },
     "switch": {
+      "guest_wifi": {
+        "name": "Guest WiFi"
+      },
       "iot_wifi": {
         "name": "IoT WiFi"
       }
